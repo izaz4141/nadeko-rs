@@ -1,0 +1,31 @@
+[package]
+name = "nadeko-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared HTTP framework for Nadeko apps."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+nadeko-core = { path = "../nadeko-core" }
+anyhow.workspace = true
+axum.workspace = true
+axum-extra.workspace = true
+form_urlencoded.workspace = true
+forwarded-header-value.workspace = true
+governor.workspace = true
+init-tracing-opentelemetry.workspace = true
+ipnet.workspace = true
+opentelemetry-otlp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tower_governor.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+utoipa.workspace = true
