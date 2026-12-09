@@ -25,6 +25,13 @@ pub struct ConfigEnv {
     pub mappings: &'static [(&'static str, &'static str)],
 }
 
+/// App-supplied merge policy for an array at a dotted config path.
+///
+/// Returning `Some` replaces the default wholesale-array behaviour; `None`
+/// lets the caller fall back to it.
+pub type ArrayMergeHook =
+    fn(path: &str, current: &[Value], incoming: &[Value]) -> Option<Vec<Value>>;
+
 static SCHEMA: OnceLock<Schema> = OnceLock::new();
 static DEFAULT_SETTINGS: OnceLock<Value> = OnceLock::new();
 static ENV: OnceLock<ConfigEnv> = OnceLock::new();
@@ -49,13 +56,13 @@ pub fn init(schema_config: ConfigSchema, env: ConfigEnv) -> Result<(), String> {
     Ok(())
 }
 
-fn schema() -> &'static Schema {
+pub fn schema() -> &'static Schema {
     SCHEMA
         .get()
         .expect("config::init must run before config access")
 }
 
-fn defaults() -> &'static Value {
+pub fn defaults() -> &'static Value {
     DEFAULT_SETTINGS
         .get()
         .expect("config::init must run before config access")
@@ -467,14 +474,32 @@ pub fn prune_empty(value: Value) -> Value {
 
 /// Merges `incoming` into `current`.
 ///
-/// Objects merge recursively, arrays replace wholesale (saved accounts keep a
-/// stored API key when the incoming account omits or blanks it), and `null`
-/// resets the path to `default`. Unknown keys in `current` are preserved.
+/// Objects merge recursively, arrays replace wholesale, and `null` resets the
+/// path to `default`. Unknown keys in `current` are preserved.
 pub fn merge_into(current: &Value, incoming: &Value, default: &Value) -> Value {
-    merge_at(current, incoming, default, "")
+    merge_into_with(current, incoming, default, None)
 }
 
-fn merge_at(current: &Value, incoming: &Value, default: &Value, path: &str) -> Value {
+/// Merges `incoming` into `current` with an app-supplied array policy.
+///
+/// [`merge_array`] receives the dotted path and both arrays. Returning `Some`
+/// replaces the default wholesale-array behaviour; `None` falls back to it.
+pub fn merge_into_with(
+    current: &Value,
+    incoming: &Value,
+    default: &Value,
+    merge_array: Option<ArrayMergeHook>,
+) -> Value {
+    merge_at(current, incoming, default, "", merge_array)
+}
+
+fn merge_at(
+    current: &Value,
+    incoming: &Value,
+    default: &Value,
+    path: &str,
+    merge_array: Option<ArrayMergeHook>,
+) -> Value {
     match (current, incoming) {
         (Value::Object(a), Value::Object(b)) => {
             let mut out = a.clone();
@@ -486,7 +511,9 @@ fn merge_at(current: &Value, incoming: &Value, default: &Value, path: &str) -> V
                     format!("{path}.{key}")
                 };
                 let next = match out.get(key) {
-                    Some(existing) => merge_at(existing, value, fallback, &child_path),
+                    Some(existing) => {
+                        merge_at(existing, value, fallback, &child_path, merge_array)
+                    }
                     None => {
                         if value.is_null() {
                             fallback.clone()
@@ -499,77 +526,15 @@ fn merge_at(current: &Value, incoming: &Value, default: &Value, path: &str) -> V
             }
             Value::Object(out)
         }
-        (Value::Array(existing), Value::Array(incoming)) if path == "accounts.saved" => {
-            Value::Array(merge_saved_accounts(existing, incoming))
+        (Value::Array(existing), Value::Array(incoming)) => {
+            match merge_array.and_then(|hook| hook(path, existing, incoming)) {
+                Some(merged) => Value::Array(merged),
+                None => Value::Array(incoming.clone()),
+            }
         }
         (_, Value::Array(b)) => Value::Array(b.clone()),
         (_, Value::Null) => default.clone(),
         (_, other) => other.clone(),
-    }
-}
-
-/// Merges saved accounts by identity, keeping a stored nonempty `api_key` when
-/// the incoming account omits or blanks it. Accounts missing from `incoming`
-/// are deleted; an explicit nonempty incoming key replaces the stored one.
-fn merge_saved_accounts(current: &[Value], incoming: &[Value]) -> Vec<Value> {
-    incoming
-        .iter()
-        .map(|account| {
-            let Some(prior) = retained_account(current, account) else {
-                return account.clone();
-            };
-            let incoming_key = account.get("api_key").and_then(Value::as_str).unwrap_or("");
-            if !incoming_key.trim().is_empty() {
-                return account.clone();
-            }
-            let prior_key = prior.get("api_key").and_then(Value::as_str).unwrap_or("");
-            if prior_key.is_empty() {
-                return account.clone();
-            }
-            let mut account = account.clone();
-            if let Some(map) = account.as_object_mut() {
-                map.insert("api_key".to_string(), Value::String(prior_key.to_string()));
-            }
-            account
-        })
-        .collect()
-}
-
-/// Finds the single stored account that `account` refers to, or `None` when the
-/// identity is missing or ambiguous.
-fn retained_account<'a>(current: &'a [Value], account: &Value) -> Option<&'a Value> {
-    if let Some(id) = account
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    {
-        return unique_match(current, |prior| {
-            prior.get("id").and_then(Value::as_str) == Some(id)
-        });
-    }
-
-    let host = account.get("host").and_then(Value::as_str);
-    let port = account.get("port");
-    let username = account.get("username").and_then(Value::as_str);
-    unique_match(current, |prior| {
-        prior
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .is_none()
-            && prior.get("host").and_then(Value::as_str) == host
-            && prior.get("port") == port
-            && prior.get("username").and_then(Value::as_str) == username
-    })
-}
-
-fn unique_match(current: &[Value], predicate: impl Fn(&Value) -> bool) -> Option<&Value> {
-    let mut matches = current.iter().filter(|prior| predicate(prior));
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        None
-    } else {
-        Some(first)
     }
 }
 
@@ -1298,222 +1263,34 @@ default = false
     }
 
     #[test]
-    fn merging_saved_accounts_preserves_api_keys() {
-        init_test();
-        let defaults = default_settings();
-        let mut current = default_settings();
-        set_path(
-            &mut current,
-            "accounts.saved",
-            serde_json::json!([
-                {
-                    "id": "u1",
-                    "host": "127.0.0.1",
-                    "port": 8181,
-                    "username": "alice",
-                    "display_name": "Alice",
-                    "label": "alice@localhost",
-                    "role": "admin",
-                    "api_key": "alice-secret"
-                },
-                {
-                    "id": "u2",
-                    "host": "127.0.0.1",
-                    "port": 8181,
-                    "username": "bob",
-                    "display_name": "Bob",
-                    "label": "bob@localhost",
-                    "role": "user",
-                    "api_key": "bob-secret"
-                }
-            ]),
-        );
-
-        let incoming = serde_json::json!({
-            "accounts": {
-                "saved": [
-                    {
-                        "id": "u1",
-                        "host": "127.0.0.1",
-                        "port": 8181,
-                        "username": "alice",
-                        "display_name": "Alice Updated",
-                        "label": "alice@localhost",
-                        "role": "admin"
-                    },
-                    {
-                        "id": "u2",
-                        "host": "127.0.0.1",
-                        "port": 8181,
-                        "username": "bob",
-                        "display_name": "Bob",
-                        "label": "bob@localhost",
-                        "role": "user",
-                        "api_key": ""
-                    },
-                    {
-                        "id": "u3",
-                        "host": "10.0.0.5",
-                        "port": 8181,
-                        "username": "carol",
-                        "display_name": "Carol",
-                        "label": "carol@remote",
-                        "role": "user",
-                        "api_key": ""
-                    }
-                ]
+    fn merge_hook_can_override_array_paths() {
+        fn merge_custom(
+            path: &str,
+            current: &[Value],
+            incoming: &[Value],
+        ) -> Option<Vec<Value>> {
+            if path != "custom.items" {
+                return None;
             }
-        });
+            Some(vec![current[0].clone(), incoming[0].clone()])
+        }
 
-        let merged = merge_into(&current, &incoming, &defaults);
-        let accounts = get_path(&merged, "accounts.saved")
-            .and_then(|v| v.as_array())
-            .expect("accounts");
-        assert_eq!(accounts.len(), 3);
-        assert_eq!(accounts[0]["api_key"], "alice-secret");
-        assert_eq!(accounts[0]["display_name"], "Alice Updated");
-        assert_eq!(accounts[1]["api_key"], "bob-secret");
-        assert_eq!(accounts[2]["api_key"], "");
-    }
+        fn replace_all(
+            _path: &str,
+            _current: &[Value],
+            _incoming: &[Value],
+        ) -> Option<Vec<Value>> {
+            None
+        }
 
-    #[test]
-    fn merging_saved_accounts_replaces_explicit_keys_and_deletes_missing_accounts() {
-        init_test();
-        let defaults = default_settings();
-        let mut current = default_settings();
-        set_path(
-            &mut current,
-            "accounts.saved",
-            serde_json::json!([
-                {
-                    "id": "u1",
-                    "host": "127.0.0.1",
-                    "port": 8181,
-                    "api_key": "old"
-                },
-                {
-                    "id": "u2",
-                    "host": "127.0.0.1",
-                    "port": 8181,
-                    "api_key": "removed"
-                }
-            ]),
-        );
-        let incoming = serde_json::json!({
-            "accounts": {
-                "saved": [
-                    {
-                        "id": "u1",
-                        "host": "127.0.0.1",
-                        "port": 8181,
-                        "api_key": "new"
-                    }
-                ]
-            }
-        });
+        let current = serde_json::json!({"custom": {"items": [1, 2]}});
+        let incoming = serde_json::json!({"custom": {"items": [3]}});
 
-        let merged = merge_into(&current, &incoming, &defaults);
-        let accounts = get_path(&merged, "accounts.saved")
-            .and_then(|v| v.as_array())
-            .expect("accounts");
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0]["id"], "u1");
-        assert_eq!(accounts[0]["api_key"], "new");
-    }
+        let merged = merge_into_with(&current, &incoming, &Value::Null, Some(merge_custom));
+        assert_eq!(merged["custom"]["items"], serde_json::json!([1, 3]));
 
-    #[test]
-    fn merging_saved_accounts_separates_empty_ids_by_username() {
-        init_test();
-        let defaults = default_settings();
-        let mut current = default_settings();
-        set_path(
-            &mut current,
-            "accounts.saved",
-            serde_json::json!([
-                {
-                    "id": "",
-                    "host": "10.0.0.5",
-                    "port": 8181,
-                    "username": "alice",
-                    "api_key": "alice-secret"
-                },
-                {
-                    "id": "",
-                    "host": "10.0.0.5",
-                    "port": 8181,
-                    "username": "bob",
-                    "api_key": "bob-secret"
-                }
-            ]),
-        );
-        let incoming = serde_json::json!({
-            "accounts": {
-                "saved": [
-                    {
-                        "id": "",
-                        "host": "10.0.0.5",
-                        "port": 8181,
-                        "username": "bob",
-                        "api_key": ""
-                    }
-                ]
-            }
-        });
-
-        let merged = merge_into(&current, &incoming, &defaults);
-        let accounts = get_path(&merged, "accounts.saved")
-            .and_then(|v| v.as_array())
-            .expect("accounts");
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0]["username"], "bob");
-        assert_eq!(accounts[0]["api_key"], "bob-secret");
-    }
-
-    #[test]
-    fn merging_saved_accounts_rejects_ambiguous_empty_id_matches() {
-        init_test();
-        let defaults = default_settings();
-        let mut current = default_settings();
-        set_path(
-            &mut current,
-            "accounts.saved",
-            serde_json::json!([
-                {
-                    "id": "",
-                    "host": "10.0.0.5",
-                    "port": 8181,
-                    "username": "alice",
-                    "api_key": "first"
-                },
-                {
-                    "id": "",
-                    "host": "10.0.0.5",
-                    "port": 8181,
-                    "username": "alice",
-                    "api_key": "second"
-                }
-            ]),
-        );
-        let incoming = serde_json::json!({
-            "accounts": {
-                "saved": [
-                    {
-                        "id": "",
-                        "host": "10.0.0.5",
-                        "port": 8181,
-                        "username": "alice",
-                        "api_key": ""
-                    }
-                ]
-            }
-        });
-
-        let merged = merge_into(&current, &incoming, &defaults);
-        let accounts = get_path(&merged, "accounts.saved")
-            .and_then(|v| v.as_array())
-            .expect("accounts");
-        assert_eq!(accounts.len(), 1);
-        assert_eq!(accounts[0]["api_key"], "");
+        let replaced = merge_into_with(&current, &incoming, &Value::Null, Some(replace_all));
+        assert_eq!(replaced["custom"]["items"], serde_json::json!([3]));
     }
 
     #[test]

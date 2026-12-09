@@ -20,7 +20,7 @@ pub mod sensitive;
 pub mod url;
 pub mod version;
 
-pub use config::{ConfigEnv, ConfigSchema};
+pub use config::{ArrayMergeHook, ConfigEnv, ConfigSchema};
 pub use master_key::{MasterKeyConfig, MasterKeyStore};
 pub use metrics::MetricsConfig;
 pub use paths::Paths;

@@ -31,6 +31,8 @@ pub struct ObservabilityConfig {
     pub excluded_paths: &'static [&'static str],
     /// Prefixes of paths that should never be traced or logged.
     pub excluded_prefixes: &'static [&'static str],
+    /// App-specific variable copied onto [`logger::LOG_LEVEL_ENV`].
+    pub log_level_env: &'static str,
 }
 
 impl Default for ObservabilityConfig {
@@ -40,6 +42,7 @@ impl Default for ObservabilityConfig {
             env_prefix: "NADEKO",
             excluded_paths: &["/api/openapi.json"],
             excluded_prefixes: &["/api/docs"],
+            log_level_env: logger::LOG_LEVEL_ENV,
         }
     }
 }
@@ -190,6 +193,14 @@ fn alias_name(prefix: &str, suffix: &str) -> String {
     format!("{prefix}_OTEL_{suffix}")
 }
 
+/// Returns the app-specific log-level variable and the shared target it feeds.
+///
+/// The pair is `None` when the app already uses the shared variable.
+pub fn log_level_alias(config: &ObservabilityConfig) -> Option<(&'static str, &'static str)> {
+    (config.log_level_env != logger::LOG_LEVEL_ENV)
+        .then_some((config.log_level_env, logger::LOG_LEVEL_ENV))
+}
+
 /// Maps `{PREFIX}_OTEL_*` variables onto the `OTEL_*` names read by the
 /// OpenTelemetry SDK.
 ///
@@ -198,6 +209,17 @@ fn alias_name(prefix: &str, suffix: &str) -> String {
 /// operator always takes precedence over its alias.
 pub fn apply_env_aliases() {
     let config = config();
+
+    if let Some((source, target)) = log_level_alias(config)
+        && std::env::var_os(target).is_none()
+        && let Ok(value) = std::env::var(source)
+        && !value.trim().is_empty()
+    {
+        // SAFETY: see the alias loop below.
+        unsafe {
+            std::env::set_var(target, value);
+        }
+    }
 
     for &suffix in OTEL_SUFFIXES {
         let otel_name = format!("OTEL_{suffix}");
@@ -416,6 +438,7 @@ mod tests {
             env_prefix: "NADEKO",
             excluded_paths: &["/api/openapi.json", "/api/nadeko/system/status"],
             excluded_prefixes: &["/api/docs"],
+            log_level_env: logger::LOG_LEVEL_ENV,
         };
 
         for path in [
@@ -441,6 +464,24 @@ mod tests {
         assert_eq!(
             alias_name("MYAPP", "SERVICE_NAME"),
             "MYAPP_OTEL_SERVICE_NAME"
+        );
+    }
+
+    #[test]
+    fn log_level_alias_is_configurable_per_app() {
+        assert_eq!(
+            log_level_alias(&ObservabilityConfig::default()),
+            None,
+            "the shared variable needs no alias"
+        );
+
+        let config = ObservabilityConfig {
+            log_level_env: "MYAPP_LOG_LEVEL",
+            ..ObservabilityConfig::default()
+        };
+        assert_eq!(
+            log_level_alias(&config),
+            Some(("MYAPP_LOG_LEVEL", logger::LOG_LEVEL_ENV))
         );
     }
 }
