@@ -4,7 +4,8 @@
 //! owns *who* a principal is and *where* credentials live. That split is this
 //! trait.
 
-pub type KeyBytes = [u8; 32];
+use nadeko_core::master_key::KeyBytes;
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("invalid credentials")]
@@ -15,6 +16,8 @@ pub enum AuthError {
     Backend(String),
     #[error("configuration error: {0}")]
     Config(String),
+    #[error("token error: {0}")]
+    Token(String),
 }
 
 /// One authenticated identity, as the app models it.
@@ -54,6 +57,12 @@ pub trait AuthBackend: Send + Sync + 'static {
 
     async fn is_admin(&self, principal: &Self::Principal) -> bool;
 
+    /// Persists a refresh token for `subject`.
+    ///
+    /// Defaults to a no-op, so [`create_session_response`] only yields a usable
+    /// token when the backend overrides this.
+    ///
+    /// [`create_session_response`]: crate::auth::jwt::create_session_response
     async fn store_refresh_token(&self, _token: &str, _subject: &str) -> Result<(), AuthError> {
         Ok(())
     }
