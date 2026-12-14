@@ -1,0 +1,373 @@
+//! Serving filesystem artifacts as HTTP downloads.
+//!
+//! Two halves of the same job: naming the download with a `Content-Disposition`
+//! header, and materializing a directory as a zip this server can serve with
+//! range support.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::HeaderValue;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use tempfile::TempPath;
+use uuid::Uuid;
+
+/// How long a built archive stays cached by default.
+pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Builds `attachment; filename="…"; filename*=UTF-8''…` for `filename`.
+///
+/// Header values are ASCII-only, so the plain `filename` parameter carries a
+/// sanitized fallback and RFC 5987 `filename*` carries the real name. Clients
+/// that understand RFC 5987 use the extended parameter; older ones fall back to
+/// the ASCII approximation.
+pub fn header(filename: &str) -> HeaderValue {
+    let fallback: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded = utf8_percent_encode(filename, NON_ALPHANUMERIC);
+
+    HeaderValue::from_str(&format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+
+/// A cached archive path and the filename to offer it under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedArtifact {
+    pub path: PathBuf,
+    pub filename: String,
+}
+
+struct Entry {
+    _guard: TempPath,
+    artifact: CachedArtifact,
+}
+
+type Slot = Arc<tokio::sync::Mutex<Option<Entry>>>;
+
+/// Archives directories into per-key zip files, one build per key.
+///
+/// Serving a directory as a single HTTP body means building an archive, and a
+/// client that issues range requests would otherwise rebuild it for every part.
+/// `ZipCache` builds each archive once and hands out its path, so
+/// `tower_http`'s `ServeFile` can serve ranges from one stable file.
+///
+/// Entries own a [`TempPath`], so dropping an entry deletes the archive. A
+/// cleaner task expires each entry after the configured TTL, and
+/// [`ZipCache::purge`] drops one on demand.
+pub struct ZipCache {
+    dir: PathBuf,
+    ttl: Duration,
+    slots: Mutex<HashMap<Uuid, Slot>>,
+}
+
+impl ZipCache {
+    /// Creates a cache inside `dir`.
+    ///
+    /// The directory is dedicated to this cache: archives left behind by an
+    /// interrupted run are removed.
+    pub fn new(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir)?;
+        remove_leftover_archives(&dir);
+        Ok(Self {
+            dir,
+            ttl: DEFAULT_TTL,
+            slots: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Overrides how long a built archive stays cached.
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    /// Returns the archive for `id`, building it from `source` on first use.
+    ///
+    /// Concurrent calls for the same `id` share a single build.
+    pub async fn get_or_build(
+        self: &Arc<Self>,
+        id: Uuid,
+        source: &Path,
+    ) -> anyhow::Result<CachedArtifact> {
+        let slot = self.slot(id);
+        let mut guard = slot.lock().await;
+
+        if let Some(entry) = guard.as_ref() {
+            return Ok(entry.artifact.clone());
+        }
+
+        let dir = self.dir.clone();
+        let source = source.to_path_buf();
+        let (temp_path, filename) =
+            tokio::task::spawn_blocking(move || build_archive(&dir, &source, id))
+                .await
+                .map_err(|error| anyhow::anyhow!("zip task panicked: {error}"))??;
+
+        let artifact = CachedArtifact {
+            path: temp_path.to_path_buf(),
+            filename,
+        };
+        *guard = Some(Entry {
+            _guard: temp_path,
+            artifact: artifact.clone(),
+        });
+        drop(guard);
+
+        self.spawn_cleaner(id, &artifact.path);
+        Ok(artifact)
+    }
+
+    /// Drops the archive for `id`, deleting the file if one is cached.
+    pub async fn purge(&self, id: Uuid) {
+        let slot = self.slot(id);
+        let mut guard = slot.lock().await;
+        *guard = None;
+    }
+
+    fn slot(&self, id: Uuid) -> Slot {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots.entry(id).or_default().clone()
+    }
+
+    fn spawn_cleaner(self: &Arc<Self>, id: Uuid, path: &Path) {
+        let cache = Arc::clone(self);
+        let path = path.to_path_buf();
+        tokio::spawn(async move {
+            tokio::time::sleep(cache.ttl).await;
+
+            let slot = cache.slot(id);
+            let mut guard = slot.lock().await;
+            let expired = guard
+                .as_ref()
+                .is_some_and(|entry| entry.artifact.path == path);
+            if expired {
+                *guard = None;
+            }
+        });
+    }
+}
+
+fn build_archive(dir: &Path, source: &Path, id: Uuid) -> anyhow::Result<(TempPath, String)> {
+    let mut temp = tempfile::Builder::new()
+        .prefix(&format!("{id}-"))
+        .suffix(".zip")
+        .tempfile_in(dir)?;
+
+    {
+        let mut zip = zip::ZipWriter::new(temp.as_file_mut());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+
+        for entry in walkdir::WalkDir::new(source) {
+            let entry = entry?;
+            let path = entry.path();
+            let name = path.strip_prefix(source).unwrap_or(path);
+
+            if path.is_file() {
+                zip.start_file(name.to_string_lossy(), options)?;
+                let mut file = std::fs::File::open(path)?;
+                std::io::copy(&mut file, &mut zip)?;
+            } else if !name.as_os_str().is_empty() {
+                zip.add_directory(name.to_string_lossy(), options)?;
+            }
+        }
+
+        zip.finish()?;
+    }
+
+    let filename = format!("{}.zip", archive_name(source));
+    Ok((temp.into_temp_path(), filename))
+}
+
+fn archive_name(source: &Path) -> String {
+    source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download")
+        .to_string()
+}
+
+fn remove_leftover_archives(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header as http_header};
+    use tower_http::services::fs::ServeFile;
+
+    fn cache() -> (tempfile::TempDir, Arc<ZipCache>) {
+        let dir = tempfile::tempdir().expect("cache dir");
+        let cache = Arc::new(ZipCache::new(dir.path()).expect("zip cache"));
+        (dir, cache)
+    }
+
+    fn source(files: &[(&str, &[u8])]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("source dir");
+        for (name, contents) in files {
+            let path = dir.path().join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("parent dir");
+            }
+            std::fs::write(path, contents).expect("write file");
+        }
+        dir
+    }
+
+    #[test]
+    fn encodes_unicode_in_the_extended_parameter() {
+        let value = header("日本語 \"test\".zip");
+        let text = value.to_str().expect("ascii header");
+
+        assert!(text.starts_with("attachment; filename=\""));
+        assert!(text.contains("filename*=UTF-8''"));
+        assert!(text.contains("%E6%97%A5%E6%9C%AC%E8%AA%9E"));
+        assert!(!text.contains('日'));
+    }
+
+    #[test]
+    fn quotes_and_backslashes_are_neutralized_in_the_fallback() {
+        let value = header("a\"b\\c.mkv");
+        let text = value.to_str().expect("ascii header");
+
+        assert!(text.contains("filename=\"a_b_c.mkv\""));
+        assert!(text.contains("filename*=UTF-8''a%22b%5Cc%2Emkv"));
+    }
+
+    #[test]
+    fn plain_ascii_names_round_trip_both_parameters() {
+        let value = header("episode.mkv");
+        let text = value.to_str().expect("ascii header");
+
+        assert_eq!(
+            text,
+            "attachment; filename=\"episode.mkv\"; filename*=UTF-8''episode%2Emkv"
+        );
+    }
+
+    #[tokio::test]
+    async fn reuses_an_existing_archive() {
+        let (_cache_dir, cache) = cache();
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let first = cache.get_or_build(id, source.path()).await.expect("build");
+        assert!(first.path.exists());
+        assert!(first.filename.ends_with(".zip"));
+
+        let second = cache.get_or_build(id, source.path()).await.expect("reuse");
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_share_one_build() {
+        let (cache_dir, cache) = cache();
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let (first, second) = tokio::join!(
+            cache.get_or_build(id, source.path()),
+            cache.get_or_build(id, source.path())
+        );
+
+        assert_eq!(first.expect("first"), second.expect("second"));
+        assert_eq!(
+            std::fs::read_dir(cache_dir.path())
+                .expect("read dir")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_contains_the_source_tree() {
+        let (_cache_dir, cache) = cache();
+        let source = source(&[("episode.mkv", b"video"), ("subs/episode.srt", b"subs")]);
+
+        let artifact = cache
+            .get_or_build(Uuid::new_v4(), source.path())
+            .await
+            .expect("build");
+
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&artifact.path).expect("open archive"))
+                .expect("valid archive");
+        let mut names = Vec::new();
+        for index in 0..archive.len() {
+            names.push(
+                archive
+                    .by_index(index)
+                    .expect("archive entry")
+                    .name()
+                    .to_string(),
+            );
+        }
+        names.sort();
+
+        assert_eq!(names, vec!["episode.mkv", "subs/", "subs/episode.srt"]);
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_the_archive() {
+        let (_cache_dir, cache) = cache();
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+        assert!(artifact.path.exists());
+
+        cache.purge(id).await;
+        assert!(!artifact.path.exists());
+    }
+
+    #[tokio::test]
+    async fn archive_supports_range_requests() {
+        let (_cache_dir, cache) = cache();
+        let source = source(&[("episode.mkv", b"video")]);
+
+        let artifact = cache
+            .get_or_build(Uuid::new_v4(), source.path())
+            .await
+            .expect("build");
+
+        let mut service = ServeFile::new(&artifact.path);
+        let request = Request::builder()
+            .uri("/")
+            .header(http_header::RANGE, "bytes=0-3")
+            .body(Body::empty())
+            .expect("request");
+        let response = service.try_call(request).await.expect("serve archive");
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    }
+}

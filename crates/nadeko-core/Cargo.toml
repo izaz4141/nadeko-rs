@@ -9,6 +9,9 @@ description = "Shared framework primitives for Nadeko apps."
 [lib]
 path = "src/lib.rs"
 
+[features]
+torrent = ["dep:librqbit"] # Adds magnet/.torrent resolution to `url::get_url_info`
+
 [dependencies]
 aes.workspace = true
 aes-gcm-siv.workspace = true
@@ -18,6 +21,7 @@ config.workspace = true
 fpe.workspace = true
 hex.workspace = true
 jsonwebtoken.workspace = true
+librqbit = { version = "8.1.1", optional = true }
 opentelemetry.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
@@ -33,4 +37,5 @@ toml.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
+uuid.workspace = true
 zeroize.workspace = true
