@@ -96,6 +96,7 @@ impl CachedArtifact {
 pub struct ZipCache {
     dir: PathBuf,
     ttl: Mutex<Duration>,
+    ttl_changed: tokio::sync::watch::Sender<u64>,
     slots: Mutex<HashMap<Uuid, Slot>>,
 }
 
@@ -115,9 +116,11 @@ impl ZipCache {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
         remove_leftover_archives(&dir);
+        let (ttl_changed, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             dir,
             ttl: Mutex::new(effective_ttl(ttl)),
+            ttl_changed,
             slots: Mutex::new(HashMap::new()),
         })
     }
@@ -147,6 +150,8 @@ impl ZipCache {
                 live.deadline = deadline;
             }
         }
+        self.ttl_changed
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     fn ttl(&self) -> Duration {
@@ -168,9 +173,13 @@ impl ZipCache {
         let slot = self.slot(id);
         let mut guard = slot.lock().await;
 
+        let now = tokio::time::Instant::now();
         if let Some(live) = guard.as_mut() {
-            live.deadline = tokio::time::Instant::now() + self.ttl();
-            return Ok(CachedArtifact(Arc::clone(&live.entry)));
+            if now < live.deadline {
+                live.deadline = now + self.ttl();
+                return Ok(CachedArtifact(Arc::clone(&live.entry)));
+            }
+            *guard = None;
         }
 
         let dir = self.dir.clone();
@@ -217,6 +226,7 @@ impl ZipCache {
         let cache = Arc::clone(self);
         let path = path.to_path_buf();
         tokio::spawn(async move {
+            let mut ttl_changed = cache.ttl_changed.subscribe();
             loop {
                 let slot = cache.slot(id);
                 let mut guard = slot.lock().await;
@@ -235,7 +245,14 @@ impl ZipCache {
 
                 let remaining = live.deadline.saturating_duration_since(now);
                 drop(guard);
-                tokio::time::sleep(remaining).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining) => {}
+                    changed = ttl_changed.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
             }
         });
     }
@@ -562,6 +579,39 @@ mod tests {
         tokio::time::advance(Duration::from_secs(11)).await;
         settle().await;
         assert!(!path.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_or_build_rebuilds_an_expired_entry_before_cleanup() {
+        let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(10)));
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let (temp_path, filename) =
+            build_archive(&cache.dir, source.path(), id).expect("build archive");
+        let old_path = temp_path.to_path_buf();
+        let entry = Arc::new(Entry {
+            path: old_path.clone(),
+            filename,
+            _guard: temp_path,
+        });
+        let old_handle = CachedArtifact(Arc::clone(&entry));
+        *cache.slot(id).lock().await = Some(LiveEntry {
+            entry,
+            deadline: tokio::time::Instant::now(),
+        });
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        let fresh = cache
+            .get_or_build(id, source.path())
+            .await
+            .expect("rebuild");
+        assert_ne!(fresh.path(), old_path);
+        assert!(old_path.exists());
+
+        drop(old_handle);
+        assert!(!old_path.exists());
     }
 
     #[tokio::test(start_paused = true)]
