@@ -42,31 +42,57 @@ pub fn header(filename: &str) -> HeaderValue {
     .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
-/// A cached archive path and the filename to offer it under.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CachedArtifact {
-    pub path: PathBuf,
-    pub filename: String,
+/// The archive on disk, shared by the cache and every caller holding a handle.
+///
+/// Dropping the last reference deletes the file, so evicting an entry only has
+/// to drop the cache's reference to leave in-flight downloads working.
+#[derive(Debug)]
+struct Entry {
+    path: PathBuf,
+    filename: String,
+    _guard: TempPath,
 }
 
-struct Entry {
-    _guard: TempPath,
-    artifact: CachedArtifact,
+/// A cached entry plus the bookkeeping the cache mutates.
+struct LiveEntry {
+    entry: Arc<Entry>,
     deadline: tokio::time::Instant,
 }
 
-type Slot = Arc<tokio::sync::Mutex<Option<Entry>>>;
+type Slot = Arc<tokio::sync::Mutex<Option<LiveEntry>>>;
+
+/// A handle to a cached archive and the filename to offer it under.
+///
+/// Cloning is cheap and keeps the archive on disk alive: the last handle to
+/// drop deletes the file. Expiring or purging a [`ZipCache`] entry only drops
+/// the cache's reference, so a download already being served keeps reading from
+/// a file that is still there.
+#[derive(Debug, Clone)]
+pub struct CachedArtifact(Arc<Entry>);
+
+impl CachedArtifact {
+    /// Path of the built archive.
+    pub fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// Filename to offer the archive under.
+    pub fn filename(&self) -> &str {
+        &self.0.filename
+    }
+}
 
 /// Archives directories into per-key zip files, one build per key.
 ///
 /// Serving a directory as a single HTTP body means building an archive, and a
 /// client that issues range requests would otherwise rebuild it for every part.
-/// `ZipCache` builds each archive once and hands out its path, so
+/// `ZipCache` builds each archive once and hands out a [`CachedArtifact`], so
 /// `tower_http`'s `ServeFile` can serve ranges from one stable file.
 ///
-/// Entries own a [`TempPath`], so dropping an entry deletes the archive. A
-/// cleaner task expires each entry once it goes unused for the configured TTL,
-/// and [`ZipCache::purge`] drops one on demand.
+/// A cleaner task expires each entry once it goes unused for the configured
+/// TTL, and [`ZipCache::purge`] drops one on demand. Both only release the
+/// cache's reference: the archive stays on disk while any returned artifact is
+/// still alive.
 pub struct ZipCache {
     dir: PathBuf,
     ttl: Duration,
@@ -104,9 +130,9 @@ impl ZipCache {
         let slot = self.slot(id);
         let mut guard = slot.lock().await;
 
-        if let Some(entry) = guard.as_mut() {
-            entry.deadline = tokio::time::Instant::now() + self.ttl;
-            return Ok(entry.artifact.clone());
+        if let Some(live) = guard.as_mut() {
+            live.deadline = tokio::time::Instant::now() + self.ttl;
+            return Ok(CachedArtifact(Arc::clone(&live.entry)));
         }
 
         let dir = self.dir.clone();
@@ -116,22 +142,25 @@ impl ZipCache {
                 .await
                 .map_err(|error| anyhow::anyhow!("zip task panicked: {error}"))??;
 
-        let artifact = CachedArtifact {
+        let entry = Arc::new(Entry {
             path: temp_path.to_path_buf(),
             filename,
-        };
-        *guard = Some(Entry {
             _guard: temp_path,
-            artifact: artifact.clone(),
+        });
+        *guard = Some(LiveEntry {
+            entry: Arc::clone(&entry),
             deadline: tokio::time::Instant::now() + self.ttl,
         });
         drop(guard);
 
-        self.spawn_cleaner(id, &artifact.path);
-        Ok(artifact)
+        self.spawn_cleaner(id, &entry.path);
+        Ok(CachedArtifact(entry))
     }
 
-    /// Drops the archive for `id`, deleting the file if one is cached.
+    /// Drops the cache's reference to the archive for `id`.
+    ///
+    /// The file is deleted once the last [`CachedArtifact`] handed out for it is
+    /// dropped, so in-flight downloads keep working.
     pub async fn purge(&self, id: Uuid) {
         let slot = self.slot(id);
         let mut guard = slot.lock().await;
@@ -153,20 +182,20 @@ impl ZipCache {
             loop {
                 let slot = cache.slot(id);
                 let mut guard = slot.lock().await;
-                let Some(entry) = guard.as_ref() else {
+                let Some(live) = guard.as_ref() else {
                     return;
                 };
-                if entry.artifact.path != path {
+                if live.entry.path != path {
                     return;
                 }
 
                 let now = tokio::time::Instant::now();
-                if now >= entry.deadline {
+                if now >= live.deadline {
                     *guard = None;
                     return;
                 }
 
-                let remaining = entry.deadline.saturating_duration_since(now);
+                let remaining = live.deadline.saturating_duration_since(now);
                 drop(guard);
                 tokio::time::sleep(remaining).await;
             }
@@ -306,11 +335,11 @@ mod tests {
         let id = Uuid::new_v4();
 
         let first = cache.get_or_build(id, source.path()).await.expect("build");
-        assert!(first.path.exists());
-        assert!(first.filename.ends_with(".zip"));
+        assert!(first.path().exists());
+        assert!(first.filename().ends_with(".zip"));
 
         let second = cache.get_or_build(id, source.path()).await.expect("reuse");
-        assert_eq!(first, second);
+        assert_eq!(first.path(), second.path());
     }
 
     #[tokio::test]
@@ -324,7 +353,7 @@ mod tests {
             cache.get_or_build(id, source.path())
         );
 
-        assert_eq!(first.expect("first"), second.expect("second"));
+        assert_eq!(first.expect("first").path(), second.expect("second").path());
         assert_eq!(
             std::fs::read_dir(cache_dir.path())
                 .expect("read dir")
@@ -344,7 +373,7 @@ mod tests {
             .expect("build");
 
         let mut archive =
-            zip::ZipArchive::new(std::fs::File::open(&artifact.path).expect("open archive"))
+            zip::ZipArchive::new(std::fs::File::open(artifact.path()).expect("open archive"))
                 .expect("valid archive");
         let mut names = Vec::new();
         for index in 0..archive.len() {
@@ -373,7 +402,7 @@ mod tests {
             .expect("build");
 
         let mut archive =
-            zip::ZipArchive::new(std::fs::File::open(&artifact.path).expect("open archive"))
+            zip::ZipArchive::new(std::fs::File::open(artifact.path()).expect("open archive"))
                 .expect("valid archive");
         let entry = archive.by_index(0).expect("archive entry");
 
@@ -412,14 +441,16 @@ mod tests {
             .get_or_build(Uuid::new_v4(), source.path())
             .await
             .expect("build");
+        let path = artifact.path().to_path_buf();
+        drop(artifact);
 
         tokio::time::advance(Duration::from_secs(9)).await;
         settle().await;
-        assert!(artifact.path.exists());
+        assert!(path.exists());
 
         tokio::time::advance(Duration::from_secs(2)).await;
         settle().await;
-        assert!(!artifact.path.exists());
+        assert!(!path.exists());
     }
 
     #[tokio::test(start_paused = true)]
@@ -429,32 +460,75 @@ mod tests {
         let id = Uuid::new_v4();
 
         let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+        let path = artifact.path().to_path_buf();
+        drop(artifact);
 
         for _ in 0..3 {
             tokio::time::advance(Duration::from_secs(9)).await;
             settle().await;
-            assert!(artifact.path.exists());
+            assert!(path.exists());
 
             let again = cache.get_or_build(id, source.path()).await.expect("touch");
-            assert_eq!(again, artifact);
+            assert_eq!(again.path(), path);
+            drop(again);
         }
 
         tokio::time::advance(Duration::from_secs(11)).await;
         settle().await;
-        assert!(!artifact.path.exists());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_keeps_the_archive_alive_for_live_handles() {
+        let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(10)));
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+        let path = artifact.path().to_path_buf();
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        settle().await;
+        assert!(path.exists());
+
+        let rebuilt = cache
+            .get_or_build(id, source.path())
+            .await
+            .expect("rebuild after expiry");
+        assert_ne!(rebuilt.path(), path);
+
+        drop(artifact);
+        assert!(!path.exists());
     }
 
     #[tokio::test]
-    async fn purge_deletes_the_archive() {
+    async fn purge_keeps_the_archive_alive_for_live_handles() {
         let (_cache_dir, cache) = cache();
         let source = source(&[("episode.mkv", b"video")]);
         let id = Uuid::new_v4();
 
         let artifact = cache.get_or_build(id, source.path()).await.expect("build");
-        assert!(artifact.path.exists());
+        let path = artifact.path().to_path_buf();
 
         cache.purge(id).await;
-        assert!(!artifact.path.exists());
+        assert!(path.exists());
+
+        drop(artifact);
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn purge_deletes_the_archive_without_handles() {
+        let (_cache_dir, cache) = cache();
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+        let path = artifact.path().to_path_buf();
+        drop(artifact);
+
+        cache.purge(id).await;
+        assert!(!path.exists());
     }
 
     #[tokio::test]
@@ -467,7 +541,7 @@ mod tests {
             .await
             .expect("build");
 
-        let mut service = ServeFile::new(&artifact.path);
+        let mut service = ServeFile::new(artifact.path());
         let request = Request::builder()
             .uri("/")
             .header(http_header::RANGE, "bytes=0-3")
