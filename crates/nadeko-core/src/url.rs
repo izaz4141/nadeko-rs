@@ -166,8 +166,9 @@ pub async fn get_url_info(
                 .and_then(|u| {
                     u.path_segments()
                         .and_then(|mut segments| segments.next_back())
-                        .map(|s| percent_decode_str(s).decode_utf8_lossy().to_string())
+                        .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
                 })
+                .and_then(|name| basename(&name))
                 .unwrap_or_else(|| "download.bin".to_string())
         });
 
@@ -180,12 +181,21 @@ pub async fn get_url_info(
     })
 }
 
+fn basename(name: &str) -> Option<String> {
+    if name.contains('\0') {
+        return None;
+    }
+
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    (!base.is_empty() && base != "." && base != "..").then(|| base.to_string())
+}
+
 /// Reads a `Content-Disposition` value into a filename.
 ///
 /// RFC 5987 `filename*` wins over plain `filename` because the plain parameter
 /// cannot carry non-ASCII characters faithfully. An empty extended value is
 /// treated as absent so it cannot hide a usable plain filename or the URL
-/// fallback.
+/// fallback. Paths are reduced to their basename.
 pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     let mut encoded = None;
@@ -194,15 +204,14 @@ pub fn filename_from_content_disposition(value: &str) -> Option<String> {
         let part = part.trim();
         if let Some(raw) = part.strip_prefix("filename*=") {
             let decoded = decode_filename_ext(raw);
-            if !decoded.is_empty() {
-                encoded = Some(decoded);
+            if let Some(name) = basename(&decoded) {
+                encoded = Some(name);
             }
         } else if let Some(raw) = part.strip_prefix("filename=") {
-            plain = Some(
-                percent_decode_str(raw.trim_matches('"'))
-                    .decode_utf8_lossy()
-                    .into_owned(),
-            );
+            let decoded = percent_decode_str(raw.trim_matches('"'))
+                .decode_utf8_lossy()
+                .into_owned();
+            plain = basename(&decoded);
         }
     }
 
@@ -566,5 +575,39 @@ mod tests {
     #[test]
     fn content_disposition_without_filename_is_none() {
         assert_eq!(filename_from_content_disposition("inline"), None);
+    }
+
+    #[test]
+    fn content_disposition_uses_the_basename() {
+        for (value, expected) in [
+            ("attachment; filename=\"../escape.txt\"", "escape.txt"),
+            ("attachment; filename=\"/etc/x/a.zip\"", "a.zip"),
+            ("attachment; filename=\"nested/file.txt\"", "file.txt"),
+            ("attachment; filename=\"..\\escape.txt\"", "escape.txt"),
+            ("attachment; filename*=UTF-8''..%2Fescape.txt", "escape.txt"),
+            (
+                "attachment; filename=\"safe.txt\"; filename*=UTF-8''../other/escape.txt",
+                "escape.txt",
+            ),
+        ] {
+            assert_eq!(
+                filename_from_content_disposition(value),
+                Some(expected.to_string()),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn content_disposition_rejects_empty_and_dot_names() {
+        for value in [
+            "attachment; filename=\"\"",
+            "attachment; filename=\".\"",
+            "attachment; filename=\"..\"",
+            "attachment; filename=\"../\"",
+            "attachment; filename=\"/etc/x/\"",
+        ] {
+            assert_eq!(filename_from_content_disposition(value), None, "{value:?}");
+        }
     }
 }
