@@ -52,4 +52,4 @@ utoipa = { version = "5.4.0", features = ["macros", "axum_extras"] }
 uuid = { version = "1.18.0", features = ["v4"] }
 walkdir = "2.5.0"
 zeroize = "1.9.2"
-zip = { version = "7.2.0", default-features = false, features = ["deflate"] }
+zip = { version = "7.2.0", default-features = false, features = ["zstd"] }

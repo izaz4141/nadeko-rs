@@ -52,6 +52,7 @@ pub struct CachedArtifact {
 struct Entry {
     _guard: TempPath,
     artifact: CachedArtifact,
+    deadline: tokio::time::Instant,
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Entry>>>;
@@ -64,8 +65,8 @@ type Slot = Arc<tokio::sync::Mutex<Option<Entry>>>;
 /// `tower_http`'s `ServeFile` can serve ranges from one stable file.
 ///
 /// Entries own a [`TempPath`], so dropping an entry deletes the archive. A
-/// cleaner task expires each entry after the configured TTL, and
-/// [`ZipCache::purge`] drops one on demand.
+/// cleaner task expires each entry once it goes unused for the configured TTL,
+/// and [`ZipCache::purge`] drops one on demand.
 pub struct ZipCache {
     dir: PathBuf,
     ttl: Duration,
@@ -77,26 +78,24 @@ impl ZipCache {
     ///
     /// The directory is dedicated to this cache: archives left behind by an
     /// interrupted run are removed.
-    pub fn new(dir: impl Into<PathBuf>) -> std::io::Result<Self> {
+    ///
+    /// `ttl` is how long an archive survives without being requested again;
+    /// `None` (or zero) falls back to [`DEFAULT_TTL`].
+    pub fn new(dir: impl Into<PathBuf>, ttl: Option<Duration>) -> std::io::Result<Self> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
         remove_leftover_archives(&dir);
         Ok(Self {
             dir,
-            ttl: DEFAULT_TTL,
+            ttl: ttl.filter(|ttl| !ttl.is_zero()).unwrap_or(DEFAULT_TTL),
             slots: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Overrides how long a built archive stays cached.
-    pub fn with_ttl(mut self, ttl: Duration) -> Self {
-        self.ttl = ttl;
-        self
-    }
-
     /// Returns the archive for `id`, building it from `source` on first use.
     ///
-    /// Concurrent calls for the same `id` share a single build.
+    /// Concurrent calls for the same `id` share a single build. Every call
+    /// postpones the expiry deadline, so archives in active use stay cached.
     pub async fn get_or_build(
         self: &Arc<Self>,
         id: Uuid,
@@ -105,7 +104,8 @@ impl ZipCache {
         let slot = self.slot(id);
         let mut guard = slot.lock().await;
 
-        if let Some(entry) = guard.as_ref() {
+        if let Some(entry) = guard.as_mut() {
+            entry.deadline = tokio::time::Instant::now() + self.ttl;
             return Ok(entry.artifact.clone());
         }
 
@@ -123,6 +123,7 @@ impl ZipCache {
         *guard = Some(Entry {
             _guard: temp_path,
             artifact: artifact.clone(),
+            deadline: tokio::time::Instant::now() + self.ttl,
         });
         drop(guard);
 
@@ -149,15 +150,25 @@ impl ZipCache {
         let cache = Arc::clone(self);
         let path = path.to_path_buf();
         tokio::spawn(async move {
-            tokio::time::sleep(cache.ttl).await;
+            loop {
+                let slot = cache.slot(id);
+                let mut guard = slot.lock().await;
+                let Some(entry) = guard.as_ref() else {
+                    return;
+                };
+                if entry.artifact.path != path {
+                    return;
+                }
 
-            let slot = cache.slot(id);
-            let mut guard = slot.lock().await;
-            let expired = guard
-                .as_ref()
-                .is_some_and(|entry| entry.artifact.path == path);
-            if expired {
-                *guard = None;
+                let now = tokio::time::Instant::now();
+                if now >= entry.deadline {
+                    *guard = None;
+                    return;
+                }
+
+                let remaining = entry.deadline.saturating_duration_since(now);
+                drop(guard);
+                tokio::time::sleep(remaining).await;
             }
         });
     }
@@ -172,7 +183,8 @@ fn build_archive(dir: &Path, source: &Path, id: Uuid) -> anyhow::Result<(TempPat
     {
         let mut zip = zip::ZipWriter::new(temp.as_file_mut());
         let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
+            .compression_method(zip::CompressionMethod::Zstd)
+            .compression_level(Some(9));
 
         for entry in walkdir::WalkDir::new(source) {
             let entry = entry?;
@@ -228,8 +240,20 @@ mod tests {
 
     fn cache() -> (tempfile::TempDir, Arc<ZipCache>) {
         let dir = tempfile::tempdir().expect("cache dir");
-        let cache = Arc::new(ZipCache::new(dir.path()).expect("zip cache"));
+        let cache = Arc::new(ZipCache::new(dir.path(), None).expect("zip cache"));
         (dir, cache)
+    }
+
+    fn cache_with_ttl(ttl: Option<Duration>) -> (tempfile::TempDir, Arc<ZipCache>) {
+        let dir = tempfile::tempdir().expect("cache dir");
+        let cache = Arc::new(ZipCache::new(dir.path(), ttl).expect("zip cache"));
+        (dir, cache)
+    }
+
+    async fn settle() {
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
     }
 
     fn source(files: &[(&str, &[u8])]) -> tempfile::TempDir {
@@ -335,6 +359,89 @@ mod tests {
         names.sort();
 
         assert_eq!(names, vec!["episode.mkv", "subs/", "subs/episode.srt"]);
+    }
+
+    #[tokio::test]
+    async fn archives_use_zstd() {
+        let (_cache_dir, cache) = cache();
+        let contents = [b'a'; 64 * 1024];
+        let source = source(&[("episode.mkv", &contents)]);
+
+        let artifact = cache
+            .get_or_build(Uuid::new_v4(), source.path())
+            .await
+            .expect("build");
+
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&artifact.path).expect("open archive"))
+                .expect("valid archive");
+        let entry = archive.by_index(0).expect("archive entry");
+
+        assert_eq!(entry.compression(), zip::CompressionMethod::Zstd);
+        assert!(entry.compressed_size() < entry.size() / 2);
+    }
+
+    #[test]
+    fn ttl_falls_back_to_the_default() {
+        let dir = tempfile::tempdir().expect("cache dir");
+
+        assert_eq!(
+            ZipCache::new(dir.path(), None).expect("zip cache").ttl,
+            DEFAULT_TTL
+        );
+        assert_eq!(
+            ZipCache::new(dir.path(), Some(Duration::ZERO))
+                .expect("zip cache")
+                .ttl,
+            DEFAULT_TTL
+        );
+        assert_eq!(
+            ZipCache::new(dir.path(), Some(Duration::from_secs(5)))
+                .expect("zip cache")
+                .ttl,
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ttl_expires_an_unused_archive() {
+        let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(10)));
+        let source = source(&[("episode.mkv", b"video")]);
+
+        let artifact = cache
+            .get_or_build(Uuid::new_v4(), source.path())
+            .await
+            .expect("build");
+
+        tokio::time::advance(Duration::from_secs(9)).await;
+        settle().await;
+        assert!(artifact.path.exists());
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert!(!artifact.path.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ttl_slides_while_the_archive_is_used() {
+        let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(10)));
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+
+        for _ in 0..3 {
+            tokio::time::advance(Duration::from_secs(9)).await;
+            settle().await;
+            assert!(artifact.path.exists());
+
+            let again = cache.get_or_build(id, source.path()).await.expect("touch");
+            assert_eq!(again, artifact);
+        }
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        settle().await;
+        assert!(!artifact.path.exists());
     }
 
     #[tokio::test]
