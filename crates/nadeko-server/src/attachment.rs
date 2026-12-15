@@ -95,8 +95,12 @@ impl CachedArtifact {
 /// still alive.
 pub struct ZipCache {
     dir: PathBuf,
-    ttl: Duration,
+    ttl: Mutex<Duration>,
     slots: Mutex<HashMap<Uuid, Slot>>,
+}
+
+fn effective_ttl(ttl: Option<Duration>) -> Duration {
+    ttl.filter(|ttl| !ttl.is_zero()).unwrap_or(DEFAULT_TTL)
 }
 
 impl ZipCache {
@@ -113,9 +117,43 @@ impl ZipCache {
         remove_leftover_archives(&dir);
         Ok(Self {
             dir,
-            ttl: ttl.filter(|ttl| !ttl.is_zero()).unwrap_or(DEFAULT_TTL),
+            ttl: Mutex::new(effective_ttl(ttl)),
             slots: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Changes how long an archive survives without being requested again.
+    ///
+    /// `None` (or zero) falls back to [`DEFAULT_TTL`], like [`ZipCache::new`].
+    /// Cached archives are rescheduled against the new TTL immediately.
+    pub async fn set_ttl(&self, ttl: Option<Duration>) {
+        let ttl = effective_ttl(ttl);
+        *self
+            .ttl
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ttl;
+
+        let slots: Vec<Slot> = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let deadline = tokio::time::Instant::now() + ttl;
+        for slot in slots {
+            let mut guard = slot.lock().await;
+            if let Some(live) = guard.as_mut() {
+                live.deadline = deadline;
+            }
+        }
+    }
+
+    fn ttl(&self) -> Duration {
+        *self
+            .ttl
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Returns the archive for `id`, building it from `source` on first use.
@@ -131,7 +169,7 @@ impl ZipCache {
         let mut guard = slot.lock().await;
 
         if let Some(live) = guard.as_mut() {
-            live.deadline = tokio::time::Instant::now() + self.ttl;
+            live.deadline = tokio::time::Instant::now() + self.ttl();
             return Ok(CachedArtifact(Arc::clone(&live.entry)));
         }
 
@@ -149,7 +187,7 @@ impl ZipCache {
         });
         *guard = Some(LiveEntry {
             entry: Arc::clone(&entry),
-            deadline: tokio::time::Instant::now() + self.ttl,
+            deadline: tokio::time::Instant::now() + self.ttl(),
         });
         drop(guard);
 
@@ -415,21 +453,69 @@ mod tests {
         let dir = tempfile::tempdir().expect("cache dir");
 
         assert_eq!(
-            ZipCache::new(dir.path(), None).expect("zip cache").ttl,
+            ZipCache::new(dir.path(), None).expect("zip cache").ttl(),
             DEFAULT_TTL
         );
         assert_eq!(
             ZipCache::new(dir.path(), Some(Duration::ZERO))
                 .expect("zip cache")
-                .ttl,
+                .ttl(),
             DEFAULT_TTL
         );
         assert_eq!(
             ZipCache::new(dir.path(), Some(Duration::from_secs(5)))
                 .expect("zip cache")
-                .ttl,
+                .ttl(),
             Duration::from_secs(5)
         );
+    }
+
+    #[tokio::test]
+    async fn set_ttl_falls_back_to_the_default() {
+        let (_cache_dir, cache) = cache();
+
+        cache.set_ttl(None).await;
+        assert_eq!(cache.ttl(), DEFAULT_TTL);
+
+        cache.set_ttl(Some(Duration::ZERO)).await;
+        assert_eq!(cache.ttl(), DEFAULT_TTL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_ttl_shortens_the_deadline_of_cached_archives() {
+        let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(10)));
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+        let path = artifact.path().to_path_buf();
+        drop(artifact);
+
+        cache.set_ttl(Some(Duration::from_secs(2))).await;
+        tokio::time::advance(Duration::from_secs(3)).await;
+        settle().await;
+
+        assert!(!path.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_ttl_extends_the_deadline_of_cached_archives() {
+        let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(2)));
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+        let path = artifact.path().to_path_buf();
+        drop(artifact);
+
+        cache.set_ttl(Some(Duration::from_secs(10))).await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert!(path.exists());
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        settle().await;
+        assert!(!path.exists());
     }
 
     #[tokio::test(start_paused = true)]
