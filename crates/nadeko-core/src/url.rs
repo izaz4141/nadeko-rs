@@ -183,7 +183,9 @@ pub async fn get_url_info(
 /// Reads a `Content-Disposition` value into a filename.
 ///
 /// RFC 5987 `filename*` wins over plain `filename` because the plain parameter
-/// cannot carry non-ASCII characters faithfully.
+/// cannot carry non-ASCII characters faithfully. An empty extended value is
+/// treated as absent so it cannot hide a usable plain filename or the URL
+/// fallback.
 pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     let mut encoded = None;
@@ -191,7 +193,10 @@ pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     for part in value.split(';') {
         let part = part.trim();
         if let Some(raw) = part.strip_prefix("filename*=") {
-            encoded = Some(decode_filename_ext(raw));
+            let decoded = decode_filename_ext(raw);
+            if !decoded.is_empty() {
+                encoded = Some(decoded);
+            }
         } else if let Some(raw) = part.strip_prefix("filename=") {
             plain = Some(
                 percent_decode_str(raw.trim_matches('"'))
@@ -538,6 +543,23 @@ mod tests {
         assert_eq!(
             filename_from_content_disposition(value),
             Some("a.mkv".to_string())
+        );
+    }
+
+    #[test]
+    fn content_disposition_ignores_empty_extended_filename() {
+        let value = "attachment; filename=\"a.mkv\"; filename*=UTF-8''";
+        assert_eq!(
+            filename_from_content_disposition(value),
+            Some("a.mkv".to_string())
+        );
+    }
+
+    #[test]
+    fn content_disposition_with_only_empty_extended_filename_is_none() {
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename*=UTF-8''"),
+            None
         );
     }
 
