@@ -56,7 +56,7 @@ struct Entry {
 /// A cached entry plus the bookkeeping the cache mutates.
 struct LiveEntry {
     entry: Arc<Entry>,
-    deadline: tokio::time::Instant,
+    last_used: tokio::time::Instant,
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<LiveEntry>>>;
@@ -100,7 +100,8 @@ pub struct ZipCache {
     slots: Mutex<HashMap<Uuid, Slot>>,
 }
 
-fn effective_ttl(ttl: Option<Duration>) -> Duration {
+/// Normalizes a configured TTL, treating `None` and zero as [`DEFAULT_TTL`].
+pub fn effective_ttl(ttl: Option<Duration>) -> Duration {
     ttl.filter(|ttl| !ttl.is_zero()).unwrap_or(DEFAULT_TTL)
 }
 
@@ -128,33 +129,27 @@ impl ZipCache {
     /// Changes how long an archive survives without being requested again.
     ///
     /// `None` (or zero) falls back to [`DEFAULT_TTL`], like [`ZipCache::new`].
-    /// Cached archives are rescheduled against the new TTL immediately.
+    /// Cached archives are re-evaluated against the new TTL and their cleaners
+    /// wake immediately. Calling this with the current effective TTL is a
+    /// no-op, so unrelated settings changes do not extend deadlines.
     pub async fn set_ttl(&self, ttl: Option<Duration>) {
         let ttl = effective_ttl(ttl);
-        *self
-            .ttl
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ttl;
-
-        let slots: Vec<Slot> = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        let deadline = tokio::time::Instant::now() + ttl;
-        for slot in slots {
-            let mut guard = slot.lock().await;
-            if let Some(live) = guard.as_mut() {
-                live.deadline = deadline;
+        {
+            let mut current = self
+                .ttl
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *current == ttl {
+                return;
             }
+            *current = ttl;
         }
         self.ttl_changed
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
-    fn ttl(&self) -> Duration {
+    /// Currently applied archive TTL.
+    pub fn ttl(&self) -> Duration {
         *self
             .ttl
             .lock()
@@ -173,10 +168,11 @@ impl ZipCache {
         let slot = self.slot(id);
         let mut guard = slot.lock().await;
 
+        let ttl = self.ttl();
         let now = tokio::time::Instant::now();
         if let Some(live) = guard.as_mut() {
-            if now < live.deadline {
-                live.deadline = now + self.ttl();
+            if now < live.last_used + ttl {
+                live.last_used = now;
                 return Ok(CachedArtifact(Arc::clone(&live.entry)));
             }
             *guard = None;
@@ -196,7 +192,7 @@ impl ZipCache {
         });
         *guard = Some(LiveEntry {
             entry: Arc::clone(&entry),
-            deadline: tokio::time::Instant::now() + self.ttl(),
+            last_used: tokio::time::Instant::now(),
         });
         drop(guard);
 
@@ -237,13 +233,14 @@ impl ZipCache {
                     return;
                 }
 
+                let deadline = live.last_used + cache.ttl();
                 let now = tokio::time::Instant::now();
-                if now >= live.deadline {
+                if now >= deadline {
                     *guard = None;
                     return;
                 }
 
-                let remaining = live.deadline.saturating_duration_since(now);
+                let remaining = deadline.saturating_duration_since(now);
                 drop(guard);
                 tokio::select! {
                     _ = tokio::time::sleep(remaining) => {}
@@ -535,6 +532,41 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[tokio::test]
+    async fn set_ttl_does_not_wait_for_a_busy_slot() {
+        let (_cache_dir, cache) = cache();
+        let slot = cache.slot(Uuid::new_v4());
+        let guard = slot.lock().await;
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            cache.set_ttl(Some(Duration::from_secs(5))),
+        )
+        .await
+        .expect("set_ttl must not wait for in-progress builds");
+        assert_eq!(cache.ttl(), Duration::from_secs(5));
+        drop(guard);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_ttl_same_value_preserves_deadlines() {
+        let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(10)));
+        let source = source(&[("episode.mkv", b"video")]);
+        let id = Uuid::new_v4();
+
+        let artifact = cache.get_or_build(id, source.path()).await.expect("build");
+        let path = artifact.path().to_path_buf();
+        drop(artifact);
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        settle().await;
+        cache.set_ttl(Some(Duration::from_secs(10))).await;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        settle().await;
+        assert!(!path.exists());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ttl_expires_an_unused_archive() {
         let (_cache_dir, cache) = cache_with_ttl(Some(Duration::from_secs(10)));
@@ -598,10 +630,10 @@ mod tests {
         let old_handle = CachedArtifact(Arc::clone(&entry));
         *cache.slot(id).lock().await = Some(LiveEntry {
             entry,
-            deadline: tokio::time::Instant::now(),
+            last_used: tokio::time::Instant::now(),
         });
 
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::advance(Duration::from_secs(11)).await;
 
         let fresh = cache
             .get_or_build(id, source.path())
