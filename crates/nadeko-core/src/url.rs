@@ -193,9 +193,10 @@ fn basename(name: &str) -> Option<String> {
 /// Reads a `Content-Disposition` value into a filename.
 ///
 /// RFC 5987 `filename*` wins over plain `filename` because the plain parameter
-/// cannot carry non-ASCII characters faithfully. An empty extended value is
-/// treated as absent so it cannot hide a usable plain filename or the URL
-/// fallback. Paths are reduced to their basename.
+/// cannot carry non-ASCII characters faithfully. Extended values are decoded
+/// with their declared charset; invalid or unsupported data is treated as
+/// absent so it cannot hide a usable plain filename or the URL fallback. Paths
+/// are reduced to their basename.
 pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     let mut encoded = None;
@@ -203,8 +204,7 @@ pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     for part in value.split(';') {
         let part = part.trim();
         if let Some(raw) = part.strip_prefix("filename*=") {
-            let decoded = decode_filename_ext(raw);
-            if let Some(name) = basename(&decoded) {
+            if let Some(name) = decode_filename_ext(raw).and_then(|name| basename(&name)) {
                 encoded = Some(name);
             }
         } else if let Some(raw) = part.strip_prefix("filename=") {
@@ -218,17 +218,53 @@ pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     encoded.or(plain)
 }
 
-fn decode_filename_ext(raw: &str) -> String {
+fn decode_filename_ext(raw: &str) -> Option<String> {
     let raw = raw.trim_matches('"');
     let mut segments = raw.splitn(3, '\'');
-    let decoded = match (segments.next(), segments.next(), segments.next()) {
-        (Some(charset), Some(_language), Some(value)) if charset.eq_ignore_ascii_case("utf-8") => {
-            value
-        }
-        _ => raw,
-    };
+    let charset = segments.next()?;
+    let _language = segments.next()?;
+    let value = segments.next()?;
 
-    percent_decode_str(decoded).decode_utf8_lossy().into_owned()
+    decode_bytes(charset, &percent_decode_strict(value)?)
+}
+
+fn percent_decode_strict(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = hex_digit(*bytes.get(index + 1)?)?;
+            let low = hex_digit(*bytes.get(index + 2)?)?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+
+    Some(decoded)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_bytes(charset: &str, bytes: &[u8]) -> Option<String> {
+    if charset.eq_ignore_ascii_case("iso-8859-1") {
+        return Some(bytes.iter().map(|&byte| char::from(byte)).collect());
+    }
+
+    let encoding = encoding_rs::Encoding::for_label(charset.as_bytes())?;
+    let (decoded, had_errors) = encoding.decode_without_bom_handling(bytes);
+    (!had_errors).then(|| decoded.into_owned())
 }
 
 async fn try_head_request(
@@ -544,6 +580,63 @@ mod tests {
             filename_from_content_disposition(value),
             Some("日本語.zip".to_string())
         );
+    }
+
+    #[test]
+    fn content_disposition_decodes_iso_8859_1() {
+        let value = "attachment; filename=\"fallback.zip\"; filename*=ISO-8859-1''caf%E9.zip";
+        assert_eq!(
+            filename_from_content_disposition(value),
+            Some("café.zip".to_string())
+        );
+    }
+
+    #[test]
+    fn content_disposition_decodes_other_declared_charsets() {
+        let value = "attachment; filename*=windows-1252''caf%E9.zip";
+        assert_eq!(
+            filename_from_content_disposition(value),
+            Some("café.zip".to_string())
+        );
+    }
+
+    #[test]
+    fn content_disposition_falls_back_for_unsupported_charset() {
+        let value = "attachment; filename=\"fallback.zip\"; filename*=x-unknown''%FF.zip";
+        assert_eq!(
+            filename_from_content_disposition(value),
+            Some("fallback.zip".to_string())
+        );
+    }
+
+    #[test]
+    fn content_disposition_falls_back_for_invalid_encoded_bytes() {
+        let value = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''%FF.zip";
+        assert_eq!(
+            filename_from_content_disposition(value),
+            Some("fallback.zip".to_string())
+        );
+    }
+
+    #[test]
+    fn content_disposition_falls_back_for_invalid_percent_escape() {
+        let value = "attachment; filename=\"fallback.zip\"; filename*=UTF-8''bad%2.zip";
+        assert_eq!(
+            filename_from_content_disposition(value),
+            Some("fallback.zip".to_string())
+        );
+    }
+
+    #[test]
+    fn content_disposition_invalid_extended_without_plain_is_none() {
+        for value in [
+            "attachment; filename*=UTF-8''%FF.zip",
+            "attachment; filename*=x-unknown''name.zip",
+            "attachment; filename*=UTF-8''bad%2.zip",
+            "attachment; filename*=UTF-8%27%27name.zip",
+        ] {
+            assert_eq!(filename_from_content_disposition(value), None, "{value:?}");
+        }
     }
 
     #[test]

@@ -2311,6 +2311,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "config",
+ "encoding_rs",
  "fpe",
  "hex 0.4.3",
  "jsonwebtoken",
