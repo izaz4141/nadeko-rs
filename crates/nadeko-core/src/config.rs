@@ -511,9 +511,7 @@ fn merge_at(
                     format!("{path}.{key}")
                 };
                 let next = match out.get(key) {
-                    Some(existing) => {
-                        merge_at(existing, value, fallback, &child_path, merge_array)
-                    }
+                    Some(existing) => merge_at(existing, value, fallback, &child_path, merge_array),
                     None => {
                         if value.is_null() {
                             fallback.clone()
@@ -1264,22 +1262,14 @@ default = false
 
     #[test]
     fn merge_hook_can_override_array_paths() {
-        fn merge_custom(
-            path: &str,
-            current: &[Value],
-            incoming: &[Value],
-        ) -> Option<Vec<Value>> {
+        fn merge_custom(path: &str, current: &[Value], incoming: &[Value]) -> Option<Vec<Value>> {
             if path != "custom.items" {
                 return None;
             }
             Some(vec![current[0].clone(), incoming[0].clone()])
         }
 
-        fn replace_all(
-            _path: &str,
-            _current: &[Value],
-            _incoming: &[Value],
-        ) -> Option<Vec<Value>> {
+        fn replace_all(_path: &str, _current: &[Value], _incoming: &[Value]) -> Option<Vec<Value>> {
             None
         }
 
