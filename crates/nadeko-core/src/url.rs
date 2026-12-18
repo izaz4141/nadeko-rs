@@ -199,12 +199,36 @@ fn basename(name: &str) -> Option<String> {
     }
 
     // Percent-encoding can push a long name past the filesystem's per-component
-    // limit; keep a hash of the full name so truncated names stay distinct.
+    // limit; keep the extension and a hash of the full name so truncated names
+    // stay distinct.
     let hash = crate::helper::sha256_hex(base);
     let suffix = format!("~{}", &hash[..HASH_HEX_CHARS]);
+
+    let (stem, extension) = split_extension(base);
+    if !extension.is_empty() {
+        let (encoded_extension, extension_fits) = encode_component(extension, MAX_COMPONENT_BYTES);
+        let reserved = suffix.len() + 1 + encoded_extension.len();
+        if extension_fits && reserved <= MAX_COMPONENT_BYTES {
+            let (mut shortened, _) = encode_component(stem, MAX_COMPONENT_BYTES - reserved);
+            shortened.push_str(&suffix);
+            shortened.push('.');
+            shortened.push_str(&encoded_extension);
+            return Some(shortened);
+        }
+    }
+
     let (mut truncated, _) = encode_component(base, MAX_COMPONENT_BYTES - suffix.len());
     truncated.push_str(&suffix);
     Some(truncated)
+}
+
+/// Splits `base` at its final dot into the stem and extension (without the
+/// dot). Names without a non-empty stem before the dot have no extension.
+fn split_extension(base: &str) -> (&str, &str) {
+    match base.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, extension),
+        _ => (base, ""),
+    }
 }
 
 /// Percent-encodes characters that are unsafe in a filename. Stops before the
@@ -814,15 +838,30 @@ mod tests {
         let long = format!("attachment; filename=\"{}.zip\"", "a".repeat(300));
         let name = filename_from_content_disposition(&long).expect("truncated name");
         assert_eq!(name.len(), 255);
-        let (prefix, hash) = name.rsplit_once('~').expect("hash suffix");
-        assert_eq!(prefix, "a".repeat(238));
+        let (body, extension) = name.rsplit_once('.').expect("extension");
+        assert_eq!(extension, "zip");
+        let (prefix, hash) = body.rsplit_once('~').expect("hash suffix");
+        assert_eq!(prefix, "a".repeat(234));
         assert_eq!(hash.len(), 16);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
 
         let longer = format!("attachment; filename=\"{}.zip\"", "a".repeat(301));
         let other = filename_from_content_disposition(&longer).expect("other truncated name");
         assert_eq!(other.len(), 255);
+        assert!(other.ends_with(".zip"));
         assert_ne!(name, other);
+    }
+
+    #[test]
+    fn content_disposition_keeps_the_encoded_extension_when_truncating() {
+        let value = format!("attachment; filename=\"{}.t?x\"", "a".repeat(300));
+        let name = filename_from_content_disposition(&value).expect("truncated name");
+        assert_eq!(name.len(), 255);
+        assert!(name.ends_with(".t%3Fx"));
+        let body = name.strip_suffix(".t%3Fx").expect("extension");
+        let (prefix, hash) = body.rsplit_once('~').expect("hash suffix");
+        assert_eq!(prefix, "a".repeat(232));
+        assert_eq!(hash.len(), 16);
     }
 
     #[test]
