@@ -168,7 +168,7 @@ pub async fn get_url_info(
                         .and_then(|mut segments| segments.next_back())
                         .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
                 })
-                .and_then(|name| basename(&name))
+                .and_then(|name| component(&name))
                 .unwrap_or_else(|| "download.bin".to_string())
         });
 
@@ -187,9 +187,16 @@ const MAX_COMPONENT_BYTES: usize = 255;
 /// Hex characters kept from the name hash when truncating.
 const HASH_HEX_CHARS: usize = 16;
 
+/// Reduces a path-like name to its final segment and sanitizes it.
 fn basename(name: &str) -> Option<String> {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    if base.is_empty() || base == "." || base == ".." || is_drive_prefix(base) {
+    component(name.rsplit(['/', '\\']).next().unwrap_or_default())
+}
+
+/// Sanitizes one filename component. Path separators, drive colons, and other
+/// characters that are unsafe in a filename are percent-encoded so distinct
+/// names stay distinct without permitting path traversal.
+fn component(base: &str) -> Option<String> {
+    if base.is_empty() || base == "." || base == ".." {
         return None;
     }
 
@@ -257,13 +264,11 @@ fn encode_component(base: &str, budget: usize) -> (String, bool) {
     (safe, true)
 }
 
-fn is_drive_prefix(base: &str) -> bool {
-    let mut chars = base.chars();
-    matches!((chars.next(), chars.next()), (Some(letter), Some(':')) if letter.is_ascii_alphabetic())
-}
-
 fn unsafe_char(ch: char) -> bool {
-    matches!(ch, '%' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || ch.is_control()
+    matches!(
+        ch,
+        '%' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '/' | '\\'
+    ) || ch.is_control()
 }
 
 /// Reads a `Content-Disposition` value into a filename.
@@ -272,8 +277,8 @@ fn unsafe_char(ch: char) -> bool {
 /// cannot carry non-ASCII characters faithfully. Extended values are decoded
 /// with their declared charset; invalid or unsupported data is treated as
 /// absent so it cannot hide a usable plain filename or the URL fallback. Paths
-/// are reduced to their basename; Windows drive prefixes are rejected and other
-/// unsafe characters are percent-encoded.
+/// are reduced to their basename, and unsafe characters (including drive colons
+/// and path separators) are percent-encoded.
 pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     let mut encoded = None;
@@ -782,14 +787,52 @@ mod tests {
     }
 
     #[test]
-    fn content_disposition_rejects_windows_drive_prefixes() {
+    fn content_disposition_encodes_windows_drive_prefixes() {
         for value in [
             "attachment; filename=\"C:victim.txt\"",
             "attachment; filename*=UTF-8''C%3Avictim.txt",
             "attachment; filename*=UTF-8''..%2FC%3Avictim.txt",
         ] {
-            assert_eq!(filename_from_content_disposition(value), None, "{value:?}");
+            assert_eq!(
+                filename_from_content_disposition(value),
+                Some("C%3Avictim.txt".to_string()),
+                "{value:?}"
+            );
         }
+    }
+
+    #[test]
+    fn url_segments_keep_separators_and_drive_colons_distinct() {
+        assert_eq!(
+            component("alice/report.pdf"),
+            Some("alice%2Freport.pdf".to_string())
+        );
+        assert_eq!(
+            component("bob/report.pdf"),
+            Some("bob%2Freport.pdf".to_string())
+        );
+        assert_ne!(component("alice/report.pdf"), component("bob/report.pdf"));
+
+        assert_eq!(
+            component("alice%2Freport.pdf"),
+            Some("alice%252Freport.pdf".to_string())
+        );
+        assert_ne!(
+            component("alice/report.pdf"),
+            component("alice%2Freport.pdf")
+        );
+
+        assert_eq!(component("a:one.pdf"), Some("a%3Aone.pdf".to_string()));
+        assert_eq!(component("b:two.pdf"), Some("b%3Atwo.pdf".to_string()));
+        assert_ne!(component("a:one.pdf"), component("b:two.pdf"));
+
+        assert_eq!(
+            component("../etc/passwd"),
+            Some("..%2Fetc%2Fpasswd".to_string())
+        );
+        assert_eq!(component(".."), None);
+        assert_eq!(component("."), None);
+        assert_eq!(component(""), None);
     }
 
     #[test]
@@ -877,7 +920,7 @@ mod tests {
 
     #[test]
     fn content_disposition_keeps_plain_fallback_when_extended_is_unsafe() {
-        let value = "attachment; filename=\"safe.txt\"; filename*=UTF-8''C%3Avictim.txt";
+        let value = "attachment; filename=\"safe.txt\"; filename*=UTF-8''bad%2.zip";
         assert_eq!(
             filename_from_content_disposition(value),
             Some("safe.txt".to_string())
