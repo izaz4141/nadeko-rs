@@ -187,7 +187,12 @@ fn basename(name: &str) -> Option<String> {
     }
 
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    (!base.is_empty() && base != "." && base != "..").then(|| base.to_string())
+    let safe = !base.is_empty()
+        && base != "."
+        && base != ".."
+        && !base.contains(':')
+        && !base.chars().any(char::is_control);
+    safe.then(|| base.to_string())
 }
 
 /// Reads a `Content-Disposition` value into a filename.
@@ -196,7 +201,8 @@ fn basename(name: &str) -> Option<String> {
 /// cannot carry non-ASCII characters faithfully. Extended values are decoded
 /// with their declared charset; invalid or unsupported data is treated as
 /// absent so it cannot hide a usable plain filename or the URL fallback. Paths
-/// are reduced to their basename.
+/// are reduced to their basename; Windows drive, stream, and control syntax is
+/// rejected.
 pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     let mut encoded = None;
@@ -702,5 +708,27 @@ mod tests {
         ] {
             assert_eq!(filename_from_content_disposition(value), None, "{value:?}");
         }
+    }
+
+    #[test]
+    fn content_disposition_rejects_windows_drive_and_stream_names() {
+        for value in [
+            "attachment; filename=\"C:victim.txt\"",
+            "attachment; filename*=UTF-8''C%3Avictim.txt",
+            "attachment; filename*=UTF-8''..%2FC%3Avictim.txt",
+            "attachment; filename=\"report.txt:stream\"",
+            "attachment; filename*=UTF-8''bad%0Aname.txt",
+        ] {
+            assert_eq!(filename_from_content_disposition(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn content_disposition_keeps_plain_fallback_when_extended_is_unsafe() {
+        let value = "attachment; filename=\"safe.txt\"; filename*=UTF-8''C%3Avictim.txt";
+        assert_eq!(
+            filename_from_content_disposition(value),
+            Some("safe.txt".to_string())
+        );
     }
 }
