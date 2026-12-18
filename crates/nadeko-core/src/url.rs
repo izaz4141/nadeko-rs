@@ -181,15 +181,40 @@ pub async fn get_url_info(
     })
 }
 
+/// Longest filename component most filesystems accept.
+const MAX_COMPONENT_BYTES: usize = 255;
+
+/// Hex characters kept from the name hash when truncating.
+const HASH_HEX_CHARS: usize = 16;
+
 fn basename(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
     if base.is_empty() || base == "." || base == ".." || is_drive_prefix(base) {
         return None;
     }
 
+    let (encoded, complete) = encode_component(base, MAX_COMPONENT_BYTES);
+    if complete {
+        return Some(encoded);
+    }
+
+    // Percent-encoding can push a long name past the filesystem's per-component
+    // limit; keep a hash of the full name so truncated names stay distinct.
+    let hash = crate::helper::sha256_hex(base);
+    let suffix = format!("~{}", &hash[..HASH_HEX_CHARS]);
+    let (mut truncated, _) = encode_component(base, MAX_COMPONENT_BYTES - suffix.len());
+    truncated.push_str(&suffix);
+    Some(truncated)
+}
+
+/// Percent-encodes characters that are unsafe in a filename. Stops before the
+/// result would exceed `budget` bytes so escapes stay whole and reports whether
+/// the whole name fit.
+fn encode_component(base: &str, budget: usize) -> (String, bool) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut safe = String::with_capacity(base.len());
+    let mut safe = String::with_capacity(base.len().min(budget));
     for ch in base.chars() {
+        let start = safe.len();
         if unsafe_char(ch) {
             let mut buf = [0u8; 4];
             for byte in ch.encode_utf8(&mut buf).bytes() {
@@ -200,8 +225,12 @@ fn basename(name: &str) -> Option<String> {
         } else {
             safe.push(ch);
         }
+        if safe.len() > budget {
+            safe.truncate(start);
+            return (safe, false);
+        }
     }
-    Some(safe)
+    (safe, true)
 }
 
 fn is_drive_prefix(base: &str) -> bool {
@@ -772,6 +801,39 @@ mod tests {
         assert_eq!(extended, Some("ab%3Ac.zip".to_string()));
         assert_eq!(literal, Some("ab%253Ac.zip".to_string()));
         assert_ne!(extended, literal);
+    }
+
+    #[test]
+    fn content_disposition_keeps_names_within_the_component_limit() {
+        let exact = "b".repeat(255);
+        assert_eq!(
+            filename_from_content_disposition(&format!("attachment; filename=\"{exact}\"")),
+            Some(exact)
+        );
+
+        let long = format!("attachment; filename=\"{}.zip\"", "a".repeat(300));
+        let name = filename_from_content_disposition(&long).expect("truncated name");
+        assert_eq!(name.len(), 255);
+        let (prefix, hash) = name.rsplit_once('~').expect("hash suffix");
+        assert_eq!(prefix, "a".repeat(238));
+        assert_eq!(hash.len(), 16);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let longer = format!("attachment; filename=\"{}.zip\"", "a".repeat(301));
+        let other = filename_from_content_disposition(&longer).expect("other truncated name");
+        assert_eq!(other.len(), 255);
+        assert_ne!(name, other);
+    }
+
+    #[test]
+    fn content_disposition_truncates_encoded_names_on_escape_boundaries() {
+        let value = format!("attachment; filename=\"{}\"", ":".repeat(300));
+        let name = filename_from_content_disposition(&value).expect("truncated name");
+        assert!(name.len() <= 255);
+        let (prefix, hash) = name.rsplit_once('~').expect("hash suffix");
+        assert_eq!(hash.len(), 16);
+        assert_eq!(prefix.len() % 3, 0);
+        assert!(prefix.chars().all(|c| c == '%' || c.is_ascii_hexdigit()));
     }
 
     #[test]
