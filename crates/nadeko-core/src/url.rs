@@ -182,17 +182,35 @@ pub async fn get_url_info(
 }
 
 fn basename(name: &str) -> Option<String> {
-    if name.contains('\0') {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    if base.is_empty() || base == "." || base == ".." || is_drive_prefix(base) {
         return None;
     }
 
-    let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let safe = !base.is_empty()
-        && base != "."
-        && base != ".."
-        && !base.contains(':')
-        && !base.chars().any(char::is_control);
-    safe.then(|| base.to_string())
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut safe = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if unsafe_char(ch) {
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).bytes() {
+                safe.push('%');
+                safe.push(HEX[(byte >> 4) as usize] as char);
+                safe.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        } else {
+            safe.push(ch);
+        }
+    }
+    Some(safe)
+}
+
+fn is_drive_prefix(base: &str) -> bool {
+    let mut chars = base.chars();
+    matches!((chars.next(), chars.next()), (Some(letter), Some(':')) if letter.is_ascii_alphabetic())
+}
+
+fn unsafe_char(ch: char) -> bool {
+    matches!(ch, '%' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || ch.is_control()
 }
 
 /// Reads a `Content-Disposition` value into a filename.
@@ -201,8 +219,8 @@ fn basename(name: &str) -> Option<String> {
 /// cannot carry non-ASCII characters faithfully. Extended values are decoded
 /// with their declared charset; invalid or unsupported data is treated as
 /// absent so it cannot hide a usable plain filename or the URL fallback. Paths
-/// are reduced to their basename; Windows drive, stream, and control syntax is
-/// rejected.
+/// are reduced to their basename; Windows drive prefixes are rejected and other
+/// unsafe characters are percent-encoded.
 pub fn filename_from_content_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     let mut encoded = None;
@@ -711,16 +729,49 @@ mod tests {
     }
 
     #[test]
-    fn content_disposition_rejects_windows_drive_and_stream_names() {
+    fn content_disposition_rejects_windows_drive_prefixes() {
         for value in [
             "attachment; filename=\"C:victim.txt\"",
             "attachment; filename*=UTF-8''C%3Avictim.txt",
             "attachment; filename*=UTF-8''..%2FC%3Avictim.txt",
-            "attachment; filename=\"report.txt:stream\"",
-            "attachment; filename*=UTF-8''bad%0Aname.txt",
         ] {
             assert_eq!(filename_from_content_disposition(value), None, "{value:?}");
         }
+    }
+
+    #[test]
+    fn content_disposition_encodes_unsafe_names_distinctly() {
+        for (value, expected) in [
+            (
+                "attachment; filename=\"report.txt:stream\"",
+                "report.txt%3Astream",
+            ),
+            (
+                "attachment; filename*=UTF-8''bad%0Aname.txt",
+                "bad%0Aname.txt",
+            ),
+            ("attachment; filename=\"ab%253Ac.zip\"", "ab%253Ac.zip"),
+            ("attachment; filename=\"what?.zip\"", "what%3F.zip"),
+            (
+                "attachment; filename=\"a|b*c<d>e.zip\"",
+                "a%7Cb%2Ac%3Cd%3Ee.zip",
+            ),
+            ("attachment; filename*=UTF-8''a%22b.zip", "a%22b.zip"),
+            ("attachment; filename=\"a\0b.zip\"", "a%00b.zip"),
+        ] {
+            assert_eq!(
+                filename_from_content_disposition(value),
+                Some(expected.to_string()),
+                "{value:?}"
+            );
+        }
+
+        let extended = filename_from_content_disposition("attachment; filename*=UTF-8''ab%3Ac.zip");
+        let literal =
+            filename_from_content_disposition("attachment; filename*=UTF-8''ab%253Ac.zip");
+        assert_eq!(extended, Some("ab%3Ac.zip".to_string()));
+        assert_eq!(literal, Some("ab%253Ac.zip".to_string()));
+        assert_ne!(extended, literal);
     }
 
     #[test]
