@@ -70,6 +70,7 @@ pub async fn get_url_info(
     cookie: Option<String>,
     user_agent: Option<String>,
     _referer: Option<String>,
+    headers: Option<Vec<(String, String)>>,
 ) -> Result<UrlInfo> {
     #[cfg(feature = "torrent")]
     {
@@ -101,17 +102,32 @@ pub async fn get_url_info(
         }
     }
 
-    // Try HEAD request first, fallback to GET with Range if it fails
-    let response = match try_head_request(&client, url, cookie.as_deref(), user_agent.as_deref())
-        .await
+    let mut request_headers = header::HeaderMap::new();
+    for (name, value) in headers.unwrap_or_default() {
+        let header_name = header::HeaderName::from_bytes(name.as_bytes())?;
+        let header_value = header::HeaderValue::from_str(&value)?;
+        request_headers.insert(header_name, header_value);
+    }
+    if let Some(c) = cookie.as_deref()
+        && !request_headers.contains_key(header::COOKIE)
     {
+        request_headers.insert(header::COOKIE, header::HeaderValue::from_str(c)?);
+    }
+    if let Some(ua) = user_agent.as_deref()
+        && !request_headers.contains_key(header::USER_AGENT)
+    {
+        request_headers.insert(header::USER_AGENT, header::HeaderValue::from_str(ua)?);
+    }
+
+    // Try HEAD request first, fallback to GET with Range if it fails
+    let response = match try_head_request(&client, url, request_headers.clone()).await {
         Ok(resp) => resp,
         Err(e) => {
             logger::warn(&format!(
                 "HEAD request failed for {}: {}, falling back to GET with Range",
                 url, e
             ));
-            try_get_range_request(&client, url, cookie.as_deref(), user_agent.as_deref()).await?
+            try_get_range_request(&client, url, request_headers.clone()).await?
         }
     };
 
@@ -139,7 +155,13 @@ pub async fn get_url_info(
 
     #[cfg(feature = "torrent")]
     if is_torrent_file(url, &content_type) {
-        let bytes = client.get(url).send().await?.bytes().await?;
+        let bytes = client
+            .get(url)
+            .headers(request_headers.clone())
+            .send()
+            .await?
+            .bytes()
+            .await?;
         let (name, total_size) =
             resolve_torrent_info(librqbit::AddTorrent::from_bytes(bytes)).await?;
 
@@ -352,18 +374,9 @@ fn decode_bytes(charset: &str, bytes: &[u8]) -> Option<String> {
 async fn try_head_request(
     client: &Client,
     url: &str,
-    cookie: Option<&str>,
-    user_agent: Option<&str>,
+    headers: header::HeaderMap,
 ) -> Result<reqwest::Response> {
-    let mut request_builder = client.head(url);
-    if let Some(c) = cookie {
-        request_builder = request_builder.header(header::COOKIE, header::HeaderValue::from_str(c)?);
-    }
-    if let Some(ua) = user_agent {
-        request_builder =
-            request_builder.header(header::USER_AGENT, header::HeaderValue::from_str(ua)?);
-    }
-    let response = request_builder.send().await?;
+    let response = client.head(url).headers(headers).send().await?;
 
     // If server returns 405 Method Not Allowed, treat as failure to trigger fallback
     if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
@@ -445,18 +458,14 @@ fn redact_url_fallback(url: &str) -> String {
 async fn try_get_range_request(
     client: &Client,
     url: &str,
-    cookie: Option<&str>,
-    user_agent: Option<&str>,
+    headers: header::HeaderMap,
 ) -> Result<reqwest::Response> {
-    let mut request_builder = client.get(url);
-    if let Some(c) = cookie {
-        request_builder = request_builder.header(header::COOKIE, header::HeaderValue::from_str(c)?);
-    }
-    if let Some(ua) = user_agent {
-        request_builder =
-            request_builder.header(header::USER_AGENT, header::HeaderValue::from_str(ua)?);
-    }
-    request_builder.send().await.map_err(|e| e.into())
+    client
+        .get(url)
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| e.into())
 }
 
 pub fn is_hls_url(url: &str, content_type: &Option<String>) -> bool {
