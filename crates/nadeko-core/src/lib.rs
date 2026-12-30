@@ -7,6 +7,7 @@
 pub mod config;
 pub mod device_tagging;
 pub mod encryption;
+pub mod error;
 pub mod fs;
 pub mod helper;
 pub mod logger;

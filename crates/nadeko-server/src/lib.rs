@@ -8,6 +8,7 @@
 pub mod attachment;
 pub mod auth;
 pub mod cookies;
+pub mod error;
 pub mod metrics;
 pub mod observability;
 pub mod ratelimit;
