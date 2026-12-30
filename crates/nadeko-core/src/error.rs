@@ -138,7 +138,7 @@ impl From<anyhow::Error> for AppError {
         Self {
             kind: ErrorKind::Internal,
             code: Cow::Borrowed(ErrorKind::Internal.default_code()),
-            message: e.to_string(),
+            message: "internal server error".to_owned(),
             source: Some(e),
         }
     }
@@ -184,7 +184,8 @@ mod tests {
         let error = AppError::from(anyhow::anyhow!("database down"));
         assert_eq!(error.kind(), ErrorKind::Internal);
         assert_eq!(error.code(), "internal");
-        assert_eq!(error.message(), "database down");
-        assert!(std::error::Error::source(&error).is_some());
+        assert_eq!(error.message(), "internal server error");
+        let source = std::error::Error::source(&error).expect("source retained");
+        assert_eq!(source.to_string(), "database down");
     }
 }

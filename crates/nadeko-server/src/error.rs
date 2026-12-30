@@ -5,7 +5,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use nadeko_core::error::{AppError, ErrorKind};
+use nadeko_core::{
+    error::{AppError, ErrorKind},
+    scrubber,
+};
 
 /// Newtype bridging a classified error to an HTTP response.
 #[derive(Debug)]
@@ -62,11 +65,24 @@ pub fn status_code(kind: ErrorKind) -> StatusCode {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+fn diagnostic(error: &AppError) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    message
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = status_code(self.0.kind());
         if status.is_server_error() {
-            tracing::error!(error = %self.0, "request failed with server error");
+            let message = diagnostic(&self.0);
+            let error = scrubber::scrub(&message);
+            tracing::error!(error = %error, "request failed with server error");
         }
         let body = Json(serde_json::json!({
             "error": self.0.message(),
@@ -106,6 +122,20 @@ mod tests {
             status_code(ErrorKind::ServiceUnavailable),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn server_diagnostic_includes_cause_chain_and_scrubs_secrets() {
+        let error = AppError::caused_by(
+            ErrorKind::Internal,
+            "query failed",
+            anyhow::anyhow!("token=secret leaked"),
+        );
+        let message = diagnostic(&error);
+        let rendered = scrubber::scrub(&message);
+        assert!(rendered.contains("query failed"), "got: {rendered}");
+        assert!(rendered.contains("token=[REDACTED]"), "got: {rendered}");
+        assert!(!rendered.contains("secret"));
     }
 
     #[test]
