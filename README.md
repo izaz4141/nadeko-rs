@@ -25,6 +25,7 @@ App-agnostic primitives:
 - `metrics` — HTTP and domain instruments configured through `MetricsConfig`.
 - `config` — settings document/schema engine with `ConfigSchema`/`ConfigEnv` injected.
 - `url` — browser client, `UrlInfo`/`get_url_info`, and URL redaction.
+- `error` — transport-agnostic `ErrorKind` and classified `AppError`.
 
 ### `nadeko-server`
 
@@ -36,6 +37,7 @@ Shared HTTP seams:
 - `ratelimit` — trusted-proxy extractor with `RateLimitEnv` for env names.
 - `observability` — traces, access logs, and OTLP wiring via `ObservabilityConfig`.
 - `metrics` — OTLP meter-provider setup with HTTP/gRPC transport selection.
+- `error` — `ApiError`/`ApiResult` and `ErrorKind` → HTTP status rendering.
 
 ## Usage
 
