@@ -361,11 +361,10 @@ pub async fn get_local_version(app: &str) -> Result<String, String> {
     } else {
         "--version"
     };
-    let output = Command::new(app)
-        .arg(varg)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(app);
+    cmd.arg(varg);
+    crate::process::hide_console_window(&mut cmd);
+    let output = cmd.output().await.map_err(|e| e.to_string())?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 

@@ -14,6 +14,7 @@ pub mod logger;
 pub mod master_key;
 pub mod metrics;
 pub mod paths;
+pub mod process;
 pub mod redacted;
 pub mod scrubber;
 pub mod security;
